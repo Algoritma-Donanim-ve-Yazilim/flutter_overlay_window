@@ -17,6 +17,7 @@ import android.graphics.Point;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
@@ -50,6 +51,7 @@ public class OverlayService extends Service implements View.OnTouchListener {
     private Resources mResources;
     public static final String INTENT_EXTRA_IS_CLOSE_WINDOW = "IsCloseWindow";
     public static boolean isRunning = false;
+    private static final String STATE_PREFS = "OverlayWindowState";
     private WindowManager windowManager = null;
     private FlutterView flutterView;
     private MethodChannel flutterChannel;
@@ -127,6 +129,7 @@ public class OverlayService extends Service implements View.OnTouchListener {
         if (notificationManager != null) {
             notificationManager.cancel(OverlayConstants.NOTIFICATION_ID);
         }
+        clearWindowState();
         instance = null;
         super.onDestroy();
     }
@@ -157,7 +160,8 @@ public class OverlayService extends Service implements View.OnTouchListener {
     @RequiresApi(api = Build.VERSION_CODES.JELLY_BEAN_MR1)
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null) return START_STICKY;
+        // Süreç öldükten sonra sistem servisi intent'siz yeniden başlatır; son pencere yeniden kurulur.
+        if (intent == null) return restoreWindow() ? START_STICKY : START_NOT_STICKY;
 
         boolean isCloseWindow = intent.getBooleanExtra(INTENT_EXTRA_IS_CLOSE_WINDOW, false);
         if (isCloseWindow) {
@@ -171,10 +175,16 @@ public class OverlayService extends Service implements View.OnTouchListener {
             return START_NOT_STICKY;
         }
 
-        mResources = getApplicationContext().getResources();
         int startX = intent.getIntExtra("startX", OverlayConstants.DEFAULT_XY);
         int startY = intent.getIntExtra("startY", OverlayConstants.DEFAULT_XY);
         boolean usePixelCoordinates = intent.getBooleanExtra("usePixelCoordinates", false);
+
+        showWindow(startX, startY, usePixelCoordinates);
+        return START_STICKY;
+    }
+
+    private void showWindow(int startX, int startY, boolean usePixelCoordinates) {
+        mResources = getApplicationContext().getResources();
 
         if (windowManager != null && flutterView != null) {
             try {
@@ -269,7 +279,99 @@ public class OverlayService extends Service implements View.OnTouchListener {
 
         flutterView.setOnTouchListener(this);
         windowManager.addView(flutterView, params);
-        return START_STICKY;
+        saveWindowState(startX, startY, usePixelCoordinates);
+    }
+
+    /** Yeniden başlatmada pencereyi aynı ayarlarla kurmak için etkin ayarları saklar. */
+    private void saveWindowState(int startX, int startY, boolean usePixelCoordinates) {
+        getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean("active", true)
+                .putInt("width", WindowSetup.width)
+                .putInt("height", WindowSetup.height)
+                .putInt("flag", WindowSetup.flag)
+                .putInt("gravity", WindowSetup.gravity)
+                .putBoolean("enable_drag", WindowSetup.enableDrag)
+                .putString("position_gravity", WindowSetup.positionGravity)
+                .putString("title", WindowSetup.overlayTitle)
+                .putString("content", WindowSetup.overlayContent)
+                .putInt("notification_visibility", WindowSetup.notificationVisibility)
+                .putInt("start_x", startX)
+                .putInt("start_y", startY)
+                .putBoolean("pixel", usePixelCoordinates)
+                .apply();
+    }
+
+    /** Sürüklenen konum sol-üst referanslı pikseldir; yeniden başlatmada pencere orada açılır. */
+    private void saveWindowPosition(WindowManager.LayoutParams params) {
+        if (params.gravity != (Gravity.TOP | Gravity.LEFT)) return;
+        SharedPreferences state = getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE);
+        if (!state.getBoolean("active", false)) return;
+        state.edit()
+                .putInt("start_x", params.x)
+                .putInt("start_y", params.y)
+                .putBoolean("pixel", true)
+                .apply();
+    }
+
+    private void clearWindowState() {
+        getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE).edit().clear().apply();
+    }
+
+    /**
+     * Saklı pencere yoksa, izin geri alınmışsa ya da pencere eklenemezse servis durur;
+     * varsayılan (tam ekran) ayarlarla pencere açılmaz.
+     */
+    private boolean restoreWindow() {
+        SharedPreferences state = getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE);
+        if (!state.getBoolean("active", false)) {
+            stopAfterFailedRestore("no saved window");
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            stopAfterFailedRestore("overlay permission missing");
+            return false;
+        }
+
+        WindowSetup.width = state.getInt("width", WindowSetup.width);
+        WindowSetup.height = state.getInt("height", WindowSetup.height);
+        WindowSetup.flag = state.getInt("flag", WindowSetup.flag);
+        WindowSetup.gravity = state.getInt("gravity", WindowSetup.gravity);
+        WindowSetup.enableDrag = state.getBoolean("enable_drag", WindowSetup.enableDrag);
+        WindowSetup.positionGravity = state.getString("position_gravity", WindowSetup.positionGravity);
+        WindowSetup.overlayTitle = state.getString("title", WindowSetup.overlayTitle);
+        WindowSetup.overlayContent = state.getString("content", WindowSetup.overlayContent);
+        WindowSetup.notificationVisibility = state.getInt("notification_visibility", WindowSetup.notificationVisibility);
+
+        // onCreate bildirimi varsayılan metinle kurdu; saklı metinle yenilenir.
+        NotificationManager notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (notificationManager != null) {
+            notificationManager.notify(OverlayConstants.NOTIFICATION_ID, buildNotification());
+        }
+
+        try {
+            showWindow(
+                    state.getInt("start_x", OverlayConstants.DEFAULT_XY),
+                    state.getInt("start_y", OverlayConstants.DEFAULT_XY),
+                    state.getBoolean("pixel", false));
+            return true;
+        } catch (RuntimeException e) {
+            if (flutterView != null) flutterView.detachFromFlutterEngine();
+            windowManager = null;
+            flutterView = null;
+            stopAfterFailedRestore("addView failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private void stopAfterFailedRestore(String reason) {
+        Log.w("OverlayService", "Window not restored: " + reason);
+        isRunning = false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } else {
+            stopForeground(true);
+        }
+        stopSelf();
     }
 
     private void updateOverlayFlag(MethodChannel.Result result, String flag) {
@@ -361,18 +463,7 @@ public class OverlayService extends Service implements View.OnTouchListener {
             overlayMessageChannel = new BasicMessageChannel(flutterEngine.getDartExecutor(), OverlayConstants.MESSENGER_TAG, JSONMessageCodec.INSTANCE);
         }
         createNotificationChannel();
-        Intent notificationIntent = new Intent(this, FlutterOverlayWindowPlugin.class);
-        int pendingFlags = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) ? PendingIntent.FLAG_IMMUTABLE : PendingIntent.FLAG_UPDATE_CURRENT;
-        PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, notificationIntent, pendingFlags);
-        final int notifyIcon = getDrawableResourceId("mipmap", "launcher");
-        Notification notification = new NotificationCompat.Builder(this, OverlayConstants.CHANNEL_ID)
-                .setContentTitle(WindowSetup.overlayTitle)
-                .setContentText(WindowSetup.overlayContent)
-                .setSmallIcon(notifyIcon == 0 ? R.drawable.notification_icon : notifyIcon)
-                .setContentIntent(pendingIntent)
-                .setVisibility(WindowSetup.notificationVisibility)
-                .setPriority(NotificationCompat.PRIORITY_MIN)
-                .build();
+        Notification notification = buildNotification();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 OverlayConstants.NOTIFICATION_ID,
@@ -383,6 +474,21 @@ public class OverlayService extends Service implements View.OnTouchListener {
             startForeground(OverlayConstants.NOTIFICATION_ID, notification);
         }
         instance = this;
+    }
+
+    private Notification buildNotification() {
+        Intent notificationIntent = new Intent(this, FlutterOverlayWindowPlugin.class);
+        int pendingFlags = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) ? PendingIntent.FLAG_IMMUTABLE : PendingIntent.FLAG_UPDATE_CURRENT;
+        PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, notificationIntent, pendingFlags);
+        final int notifyIcon = getDrawableResourceId("mipmap", "launcher");
+        return new NotificationCompat.Builder(this, OverlayConstants.CHANNEL_ID)
+                .setContentTitle(WindowSetup.overlayTitle)
+                .setContentText(WindowSetup.overlayContent)
+                .setSmallIcon(notifyIcon == 0 ? R.drawable.notification_icon : notifyIcon)
+                .setContentIntent(pendingIntent)
+                .setVisibility(WindowSetup.notificationVisibility)
+                .setPriority(NotificationCompat.PRIORITY_MIN)
+                .build();
     }
 
     private void createNotificationChannel() {
@@ -461,6 +567,7 @@ public class OverlayService extends Service implements View.OnTouchListener {
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
                     saveLastPosition(params.x, params.y);
+                    saveWindowPosition(params);
                     lastYPosition = params.y;
                     return false;
             }
